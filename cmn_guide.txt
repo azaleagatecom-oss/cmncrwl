@@ -1,0 +1,125 @@
+Common Crawl cmn.py Guide for all commoncrawl lovers ((and Those Who Were Forced to Struggle ^^)
+============================
+
+What this script does
+---------------------
+- Queries Common Crawl index rows and saves results to JSONL/CSV.
+- Can optionally fetch WARC records and extract page text.
+- Supports two index sources:
+  1) API mode: pattern/domain search (original behavior)
+  2) Athena mode: SQL query over large index tables
+
+
+1) Common prerequisites (both modes)
+------------------------------------
+PowerShell setup:
+
+```powershell
+cd F:\cmncrwl
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+```
+
+  for macOS use  
+   ><          ><
+python3 -m venv venv
+source ./venv/bin/activate
+   ><          ><
+Check dependencies:
+
+```powershell
+python -c "import requests,bs4,lxml,warcio,boto3; print('deps ok')"
+```
+
+
+2) API mode (before Athena) - domain/pattern based
+---------------------------------------------------
+Use this when you target one domain or URL pattern.
+
+HEADS UP:
+- This is URL-pattern matching, not full-page text search.
+- Wildcard here is glob-style (`*`), not full regex.
+- If wildcard gives HTTP 400, auto-fallback may broaden the query.
+
+Basic domain crawl:
+
+```powershell
+python cmn.py --index-source api --crawl CC-MAIN-2026-04 --url "reliefweb.int" --matchType domain --limit 5000 --out-jsonl reliefweb_domain_5000.jsonl --out-csv reliefweb_domain_5000.csv
+```
+
+Only report pages (more precise than wildcard):
+
+```powershell
+python cmn.py --index-source api --crawl CC-MAIN-2026-04 --url "https://reliefweb.int/report/" --matchType prefix --filter "mime:text/html" --limit 5000 --out-jsonl reliefweb_report_5000.jsonl --out-csv reliefweb_report_5000.csv
+```
+
+URL pattern with "flood" (may 400/fallback depending on index behavior):
+
+```powershell
+python cmn.py --index-source api --crawl CC-MAIN-2026-04 --url "*://reliefweb.int/*flood*" --matchType wildcard --no-auto-fallback --limit 500 --out-jsonl reliefweb_flood_wildcard.jsonl --out-csv reliefweb_flood_wildcard.csv
+```
+
+Safer flood workflow:
+1. Pull domain/report rows first.
+2. Filter locally with regex on the `url` field (example script: `filter_flood.py`).
+
+Run local filter script (uses `/report/.*flood`):
+
+```powershell
+python filter_flood.py
+```
+
+Extract text from matched rows:
+
+```powershell
+python extract_text_from_jsonl.py reliefweb_report_flood_200.jsonl reliefweb_report_texts 20
+```
+
+
+3) Athena mode - broad/web-wide index querying
+----------------------------------------------
+Use this when you need large-scale querying beyond one domain/pattern.
+
+Athena prerequisites:
+- AWS account with Athena access.
+- S3 bucket/prefix for Athena query results.
+- IAM permissions:
+  - `athena:StartQueryExecution`
+  - `athena:GetQueryExecution`
+  - `athena:GetQueryResults`
+  - `s3:PutObject`, `s3:GetObject`, `s3:ListBucket` on result bucket
+- AWS credentials configured (`aws configure` or `--athena-profile`).
+
+SQL template is included:
+- `athena_flood_query.sql`
+
+Run Athena mode:
+
+```powershell
+python cmn.py --index-source athena --athena-database ccindex --athena-output "s3://your-bucket/athena-results/" --athena-query-file athena_flood_query.sql --limit 5000 --out-jsonl flood_athena.jsonl --out-csv flood_athena.csv
+```
+
+Notes:
+- In Athena mode, `--athena-output` is required.
+- Provide one of `--athena-query` or `--athena-query-file`.
+- API paging flags (`--auto-page`, `--resume`, `--checkpoint`) are API-only.
+
+
+4) Optional text extraction (both modes)
+----------------------------------------
+If output rows include `filename`, `offset`, and `length`, you can extract text directly:
+
+```powershell
+python cmn.py --index-source api --crawl CC-MAIN-2026-04 --url "reliefweb.int" --matchType domain --limit 200 --fetch-text 20 --text-dir cc_texts --out-jsonl sample.jsonl --out-csv sample.csv
+```
+
+
+5) Troubleshooting
+------------------
+- `boto3 is required`:
+  - Activate venv and reinstall requirements.
+- API wildcard returns 400:
+  - Use `prefix` or `domain`, or test with `--no-auto-fallback`.
+- No results:
+  - Broaden pattern, reduce filters, or change crawl ID.

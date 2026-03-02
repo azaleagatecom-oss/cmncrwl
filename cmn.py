@@ -18,6 +18,18 @@ DEFAULT_FIELDS = [
     "filename", "offset", "length", "digest",
 ]
 DEFAULT_RETRY_STATUSES = {429, 500, 502, 503, 504}
+ATHENA_ALIAS_FIELDS = {
+    "url": ["url"],
+    "urlkey": ["urlkey", "url_surtkey"],
+    "timestamp": ["timestamp", "fetch_time", "crawl_timestamp"],
+    "status": ["status", "fetch_status", "status_code", "http_status_code"],
+    "mime": ["mime", "content_mime_type", "mime_detected", "mime_type"],
+    "languages": ["languages", "content_languages", "language"],
+    "filename": ["filename", "warc_filename"],
+    "offset": ["offset", "warc_record_offset", "warc_offset"],
+    "length": ["length", "warc_record_length"],
+    "digest": ["digest", "content_digest", "warc_payload_digest"],
+}
 
 try:
     import boto3
@@ -163,6 +175,114 @@ def request_with_retries(
     if last_err:
         raise last_err
     raise RuntimeError("request_with_retries failed without exception")
+
+
+def make_boto3_session(profile: str | None):
+    if boto3 is None:
+        raise RuntimeError("boto3 is required. Install with: pip install boto3")
+    return boto3.session.Session(profile_name=profile) if profile else boto3.session.Session()
+
+
+def normalize_index_row(row: dict) -> dict:
+    out = dict(row)
+    for canonical, aliases in ATHENA_ALIAS_FIELDS.items():
+        if out.get(canonical) not in (None, ""):
+            continue
+        for alias in aliases:
+            v = row.get(alias)
+            if v not in (None, ""):
+                out[canonical] = v
+                break
+    return out
+
+
+def read_athena_query(args) -> str:
+    if args.athena_query and args.athena_query_file:
+        raise ValueError("Use either --athena-query or --athena-query-file, not both.")
+    if args.athena_query:
+        return args.athena_query
+    if args.athena_query_file:
+        with open(args.athena_query_file, "r", encoding="utf-8") as f:
+            return f.read()
+    raise ValueError("Athena mode requires --athena-query or --athena-query-file.")
+
+
+def start_athena_query(
+    client,
+    query: str,
+    database: str | None,
+    output_location: str,
+    workgroup: str | None,
+) -> str:
+    kwargs = {
+        "QueryString": query,
+        "ResultConfiguration": {"OutputLocation": output_location},
+    }
+    if database:
+        kwargs["QueryExecutionContext"] = {"Database": database}
+    if workgroup:
+        kwargs["WorkGroup"] = workgroup
+    resp = client.start_query_execution(**kwargs)
+    return resp["QueryExecutionId"]
+
+
+def wait_for_athena_query(
+    client,
+    query_execution_id: str,
+    poll_seconds: float,
+    max_wait_seconds: float,
+):
+    start = time.time()
+    while True:
+        resp = client.get_query_execution(QueryExecutionId=query_execution_id)
+        status_info = resp.get("QueryExecution", {}).get("Status", {})
+        state = status_info.get("State")
+        if state == "SUCCEEDED":
+            return
+        if state in ("FAILED", "CANCELLED"):
+            reason = status_info.get("StateChangeReason", "")
+            raise RuntimeError(f"Athena query {state.lower()}: {reason}")
+        if time.time() - start > max_wait_seconds:
+            raise TimeoutError(f"Athena query timed out after {max_wait_seconds:.0f}s")
+        time.sleep(max(0.2, poll_seconds))
+
+
+def iter_athena_results(client, query_execution_id: str, limit: int | None):
+    next_token = None
+    yielded = 0
+    skipped_header = False
+
+    while True:
+        kwargs = {"QueryExecutionId": query_execution_id, "MaxResults": 1000}
+        if next_token:
+            kwargs["NextToken"] = next_token
+        resp = client.get_query_results(**kwargs)
+
+        result_set = resp.get("ResultSet", {})
+        col_info = result_set.get("ResultSetMetadata", {}).get("ColumnInfo", [])
+        columns = [c.get("Name", "") for c in col_info]
+
+        for row in result_set.get("Rows", []):
+            data = row.get("Data", [])
+            values = [item.get("VarCharValue", "") for item in data]
+            if len(values) < len(columns):
+                values.extend([""] * (len(columns) - len(values)))
+            result_row = {columns[i]: values[i] for i in range(len(columns))}
+
+            # Athena includes a header row as the first result row.
+            if not skipped_header and columns and all(result_row.get(c, "") == c for c in columns):
+                skipped_header = True
+                continue
+            skipped_header = True
+
+            yield result_row
+            yielded += 1
+            if limit is not None and yielded >= limit:
+                return
+
+        next_token = resp.get("NextToken")
+        if not next_token:
+            break
 
 
 def stream_cdx(
@@ -515,9 +635,7 @@ def get_s3_client(
     endpoint: str | None,
     max_attempts: int,
 ):
-    if boto3 is None:
-        raise RuntimeError("boto3 is required for S3 mode. Install with: pip install boto3")
-    session = boto3.session.Session(profile_name=profile) if profile else boto3.session.Session()
+    session = make_boto3_session(profile)
     cfg = BotoConfig(retries={"max_attempts": max_attempts, "mode": "standard"})
     return session.client("s3", region_name=region, endpoint_url=endpoint, config=cfg)
 
@@ -589,8 +707,9 @@ def warn_if_suspicious_pattern(url_pattern: str, match_type: str):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--crawl", required=True, help="e.g., CC-MAIN-2026-04")
-    ap.add_argument("--url", required=True, help='URL pattern, e.g. "*flood*" or "reliefweb.int/*flood*"')
+    ap.add_argument("--index-source", default="api", choices=["api", "athena"], help="Index backend: Common Crawl API or AWS Athena")
+    ap.add_argument("--crawl", required=False, help="e.g., CC-MAIN-2026-04 (required in --index-source api)")
+    ap.add_argument("--url", required=False, help='URL pattern, e.g. "*flood*" or "reliefweb.int/*flood*" (required in --index-source api)')
     ap.add_argument("--matchType", default="wildcard", choices=["exact", "prefix", "host", "domain", "wildcard"], help="CDX matchType")
     ap.add_argument("--filter", action="append", default=None, help='Repeatable. e.g. --filter "status:200" --filter "mime:text/html"')
     ap.add_argument("--no-default-status", action="store_true", help="Do not add default status:200 filter")
@@ -631,24 +750,57 @@ def main():
     ap.add_argument("--s3-requester-pays", action="store_true", help="Enable Requester Pays for S3")
     ap.add_argument("--auto-fallback", dest="auto_fallback", action="store_true", help="Auto-fallback from wildcard to prefix/domain on 400")
     ap.add_argument("--no-auto-fallback", dest="auto_fallback", action="store_false", help="Disable auto fallback")
+    ap.add_argument("--athena-query", default=None, help="SQL query to run in Athena (required in --index-source athena unless --athena-query-file is set)")
+    ap.add_argument("--athena-query-file", default=None, help="Path to SQL file for Athena query")
+    ap.add_argument("--athena-database", default="ccindex", help="Athena database name")
+    ap.add_argument("--athena-output", default=None, help="S3 output path for Athena query results, e.g. s3://my-bucket/athena-results/")
+    ap.add_argument("--athena-workgroup", default=None, help="Athena workgroup name")
+    ap.add_argument("--athena-profile", default=None, help="AWS profile name for Athena")
+    ap.add_argument("--athena-region", default=None, help="AWS region for Athena")
+    ap.add_argument("--athena-poll-seconds", type=float, default=2.0, help="Polling interval while waiting for Athena query completion")
+    ap.add_argument("--athena-max-wait", type=float, default=1800.0, help="Max seconds to wait for Athena query completion")
     ap.set_defaults(auto_fallback=True)
     args = ap.parse_args()
 
-    warn_if_suspicious_pattern(args.url, args.matchType)
+    if args.index_source == "api":
+        if not args.crawl:
+            warn("--crawl is required when --index-source api")
+            sys.exit(1)
+        if not args.url:
+            warn("--url is required when --index-source api")
+            sys.exit(1)
+        warn_if_suspicious_pattern(args.url, args.matchType)
 
     if (args.file_type in ("wat", "wet") or args.filename_pattern) and not args.allow_offset_mismatch:
         warn("Filename override in effect. Ensure offsets/lengths match the selected file type.")
 
-    if args.resume and not args.auto_page:
-        warn("--resume requires --auto-page")
-        sys.exit(1)
+    if args.index_source == "api":
+        if args.resume and not args.auto_page:
+            warn("--resume requires --auto-page")
+            sys.exit(1)
 
-    if args.resume and not args.checkpoint:
-        warn("--resume requires --checkpoint")
-        sys.exit(1)
+        if args.resume and not args.checkpoint:
+            warn("--resume requires --checkpoint")
+            sys.exit(1)
 
-    if args.checkpoint and not args.auto_page:
-        warn("--checkpoint is only used with --auto-page; ignoring.")
+        if args.checkpoint and not args.auto_page:
+            warn("--checkpoint is only used with --auto-page; ignoring.")
+    else:
+        if args.auto_page:
+            warn("--auto-page is only supported in --index-source api mode")
+            sys.exit(1)
+        if args.resume:
+            warn("--resume is only supported in --index-source api mode")
+            sys.exit(1)
+        if args.checkpoint:
+            warn("--checkpoint is only supported in --index-source api mode")
+            sys.exit(1)
+        if args.page is not None or args.page_size is not None or args.server_limit is not None:
+            warn("--page/--page-size/--server-limit are only supported in --index-source api mode")
+            sys.exit(1)
+        if not args.athena_output:
+            warn("--athena-output is required in --index-source athena mode")
+            sys.exit(1)
 
     filters = []
     if not args.no_default_status:
@@ -671,7 +823,7 @@ def main():
 
     rows_for_text: list[dict] = []
 
-    if args.auto_page:
+    if args.index_source == "api" and args.auto_page:
         if args.fields and args.fields.strip().lower() == "all":
             warn("--fields all is not supported with --auto-page; provide explicit fields instead.")
             sys.exit(1)
@@ -814,7 +966,7 @@ def main():
         info(f"[+] Wrote JSONL: {args.out_jsonl} ({rows_written} rows)")
         info(f"[+] Wrote CSV:  {args.out_csv}")
 
-    else:
+    elif args.index_source == "api":
         index_url = build_index_url(
             crawl=args.crawl,
             url_pattern=effective_url_pattern,
@@ -884,6 +1036,72 @@ def main():
         info(f"[+] Wrote JSONL: {args.out_jsonl} ({len(rows)} rows)")
 
         # Save CSV
+        if args.fields:
+            if args.fields.strip().lower() == "all":
+                all_fields = set()
+                for r in rows:
+                    all_fields.update(r.keys())
+                fieldnames = sorted(all_fields)
+            else:
+                fieldnames = [f.strip() for f in args.fields.split(",") if f.strip()]
+        else:
+            fieldnames = DEFAULT_FIELDS
+        write_csv(args.out_csv, rows, fieldnames)
+        info(f"[+] Wrote CSV:  {args.out_csv}")
+
+    else:
+        try:
+            athena_query = read_athena_query(args).strip()
+        except Exception as e:
+            warn(str(e))
+            sys.exit(1)
+        if not athena_query:
+            warn("Athena query is empty.")
+            sys.exit(1)
+
+        info("[+] Athena query submission...")
+        rows: list[dict] = []
+        seen = set()
+        try:
+            athena_session = make_boto3_session(args.athena_profile)
+            athena_client = athena_session.client("athena", region_name=args.athena_region)
+            query_execution_id = start_athena_query(
+                athena_client,
+                query=athena_query,
+                database=args.athena_database,
+                output_location=args.athena_output,
+                workgroup=args.athena_workgroup,
+            )
+            info(f"[+] Athena query id: {query_execution_id}")
+            wait_for_athena_query(
+                athena_client,
+                query_execution_id=query_execution_id,
+                poll_seconds=args.athena_poll_seconds,
+                max_wait_seconds=args.athena_max_wait,
+            )
+            info("[+] Athena query succeeded. Downloading rows...")
+            for raw_row in iter_athena_results(athena_client, query_execution_id, limit=limit):
+                row = normalize_index_row(raw_row)
+                u = row.get("url", "")
+                if args.dedupe_url and u:
+                    key = u.strip().lower()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                rows.append(row)
+                if args.fetch_text > 0 and len(rows_for_text) < args.fetch_text:
+                    rows_for_text.append(row)
+        except (BotoCoreError, ClientError, NoCredentialsError, RuntimeError, TimeoutError) as e:
+            warn(f"Athena error: {e}")
+            sys.exit(1)
+
+        if not rows:
+            warn("No Athena results.")
+            sys.exit(2)
+
+        write_jsonl(args.out_jsonl, rows)
+        info(f"[+] Wrote JSONL: {args.out_jsonl} ({len(rows)} rows)")
+
         if args.fields:
             if args.fields.strip().lower() == "all":
                 all_fields = set()
